@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#0f1115">
+<title>MiniDrone 遥控</title>
+<style>
+  :root{
+    --bg:#0f1115; --card:#181c24; --line:#2a3140;
+    --fg:#e9eef5; --muted:#8b94a5;
+    --accent:#4da3ff; --ok:#2fd27a; --danger:#ff4d4f; --warn:#ffb020;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;
+  }
+  .wrap{max-width:520px;margin:0 auto;padding:14px 16px 28px}
+  .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+  .title{font-size:17px;font-weight:600;letter-spacing:.5px}
+  .pill{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--muted)}
+  .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 8px var(--warn)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  .cell{background:#12161e;border:1px solid var(--line);border-radius:10px;padding:9px 10px}
+  .k{font-size:11px;color:var(--muted);letter-spacing:.5px}
+  .v{font-size:19px;font-weight:600;margin-top:3px;font-variant-numeric:tabular-nums}
+  .motors{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}
+  .motors .cell{text-align:center}
+  .motors .v{font-size:16px}
+  .thrRow{display:flex;align-items:center;gap:14px}
+  .thrVal{min-width:74px;text-align:right;font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
+  input[type=range]{
+    -webkit-appearance:none;appearance:none;width:100%;height:56px;background:transparent;margin:0;
+  }
+  input[type=range]::-webkit-slider-runnable-track{
+    height:16px;border-radius:8px;background:linear-gradient(90deg,#243044,#39516e);
+  }
+  input[type=range]::-webkit-slider-thumb{
+    -webkit-appearance:none;width:38px;height:38px;border-radius:50%;
+    background:var(--accent);margin-top:-11px;border:3px solid #0f1115;box-shadow:0 0 10px rgba(77,163,255,.45);
+  }
+  input[type=range]:disabled::-webkit-slider-thumb{background:#4a5364;box-shadow:none}
+  .btns{display:grid;grid-template-columns:1.6fr 1fr;gap:10px;margin-top:4px}
+  button{
+    font:inherit;color:var(--fg);border:1px solid var(--line);border-radius:12px;
+    background:#222834;padding:18px 10px;font-size:17px;font-weight:600;letter-spacing:1px;
+    transition:filter .12s;
+  }
+  button:active{filter:brightness(1.25)}
+  #armBtn{background:#173a2a;border-color:#255c41;color:#c8ffe3}
+  #armBtn.armed{background:#3a1f1f;border-color:#6b2b2b;color:#ffd6d6}
+  #stopBtn{background:#3a1f1f;border-color:#6b2b2b;color:#ffd6d6}
+  .state{display:flex;justify-content:space-between;align-items:center;font-size:14px}
+  .state b{font-size:15px}
+  .hint{font-size:12px;color:var(--muted);line-height:1.6;margin-top:2px}
+  .warnline{color:var(--warn)}
+  .tune{display:flex;align-items:center;gap:10px;margin-top:8px}
+  .tune label{width:34px;font-size:13px;color:var(--muted)}
+  .tune input[type=range]{height:40px}
+  .tune .val{width:58px;text-align:right;font-size:14px;font-variant-numeric:tabular-nums}
+  .mini{font-size:12px;padding:6px 10px;border-radius:8px;background:#222834;border:1px solid var(--line);color:var(--muted)}
+  .tips{margin-top:8px;font-size:12.5px;line-height:1.7;color:var(--warn)}
+  .logbox{
+    height:200px;overflow-y:auto;background:#0b0e13;border:1px solid var(--line);
+    border-radius:10px;padding:8px 10px;margin:8px 0 0;
+    font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    color:#b9c4d4;white-space:pre-wrap;word-break:break-all;
+    -webkit-user-select:text;user-select:text;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="title">MiniDrone</div>
+    <div class="pill"><span id="linkDot" class="dot"></span><span id="linkTxt">连接中…</span></div>
+  </div>
+
+  <div class="card">
+    <div class="state">
+      <span>状态</span>
+      <b id="armState" style="color:var(--muted)">未知</b>
+    </div>
+    <div class="hint" id="linkHint">等待手机发送指令…</div>
+    <div class="tips" id="tips"></div>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <div class="cell"><div class="k">ROLL</div><div class="v" id="roll">–</div></div>
+      <div class="cell"><div class="k">PITCH</div><div class="v" id="pitch">–</div></div>
+      <div class="cell"><div class="k">YAW</div><div class="v" id="yaw">–</div></div>
+    </div>
+    <div class="motors">
+      <div class="cell"><div class="k">FL</div><div class="v" id="fl">–</div></div>
+      <div class="cell"><div class="k">FR</div><div class="v" id="fr">–</div></div>
+      <div class="cell"><div class="k">RL</div><div class="v" id="rl">–</div></div>
+      <div class="cell"><div class="k">RR</div><div class="v" id="rr">–</div></div>
+    </div>
+    <div class="motors" style="grid-template-columns:1fr 1fr">
+      <div class="cell"><div class="k">电池</div><div class="v" id="vbat">–</div></div>
+      <div class="cell"><div class="k">输出油门</div><div class="v" id="thrOut">–</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="thrRow">
+      <input id="thr" type="range" min="0" max="65" step="0.5" value="0" disabled>
+      <div class="thrVal"><span id="thrVal">0</span>%</div>
+    </div>
+    <div class="btns">
+      <button id="armBtn">解锁</button>
+      <button id="stopBtn">急停</button>
+    </div>
+    <div class="hint" id="hint">解锁后拖动滑块给油门。<span class="warnline">失联 1.2 秒会自动停桨。</span></div>
+  </div>
+
+  <div class="card">
+    <div class="state"><span>调参（实时生效）</span><button id="tuneReset" class="mini">恢复默认</button></div>
+    <div class="tune"><label>角度Kp</label><input id="kp" type="range" min="0" max="30" step="0.5" value="12"><span class="val" id="kpV">12.0</span></div>
+    <div class="tune"><label>速率Kp</label><input id="kd" type="range" min="0" max="0.5" step="0.01" value="0.12"><span class="val" id="kdV">0.120</span></div>
+    <div class="tune"><label>限幅</label><input id="lim" type="range" min="5" max="45" step="1" value="20"><span class="val" id="limV">20%</span></div>
+    <div class="tune" style="justify-content:space-between">
+      <span style="font-size:13px;color:var(--muted)">偏航方向（自旋更快就切一下）</span>
+      <button id="yawBtn" class="mini">+1</button>
+    </div>
+    <div class="hint">角度Kp 大 → 回中快但易摆；速率Kp 大 → 抗扰强但易抖。边看日志边调。</div>
+  </div>
+
+  <div class="card">
+    <div class="state"><span>串口日志</span><span class="k" id="logMeta">--</span></div>
+    <pre id="log" class="logbox">等待日志…</pre>
+    <div class="hint">离开数据线后靠这里读数据，可直接长按复制。</div>
+  </div>
+</div>
+
+<script>
+  var $ = function (id) { return document.getElementById(id); };
+  var wantArm = false;
+  var armClickAt = 0;
+  var lastLink = null;
+  var lastOkAt = Date.now();
+  var initDone = false;
+  var yawSign = 1;
+
+  function post() {
+    if (!initDone) { return; }
+    fetch('/cmd', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        thr: parseFloat($('thr').value),
+        arm: wantArm ? 1 : 0,
+        kp: parseFloat($('kp').value),
+        kd: parseFloat($('kd').value),
+        lim: parseFloat($('lim').value),
+        ysign: yawSign
+      })
+    }).then(function (r) { return r.json(); })
+      .then(render)
+      .catch(function () {
+        $('linkDot').className = 'dot';
+        $('linkTxt').textContent = '断开';
+      });
+  }
+
+  function render(s) {
+    lastOkAt = Date.now();
+    $('roll').textContent = s.roll.toFixed(1) + '°';
+    $('pitch').textContent = s.pitch.toFixed(1) + '°';
+    $('yaw').textContent = s.yaw.toFixed(1) + '°';
+    $('fl').textContent = s.fl.toFixed(0) + '%';
+    $('fr').textContent = s.fr.toFixed(0) + '%';
+    $('rl').textContent = s.rl.toFixed(0) + '%';
+    $('rr').textContent = s.rr.toFixed(0) + '%';
+    $('vbat').textContent = s.vbat.toFixed(2) + 'V';
+    $('thrOut').textContent = s.thr.toFixed(1) + '%';
+
+    var armed = s.armed === 1;
+    $('armState').textContent = armed ? '已解锁（电机可转）' : '已上锁';
+    $('armState').style.color = armed ? 'var(--danger)' : 'var(--muted)';
+    $('thr').disabled = false;
+
+    /* 解锁请求 0.8 秒内没生效（失联或倾角过大），自动复位按钮，避免状态卡住 */
+    if (!armed && wantArm && Date.now() - armClickAt > 800) {
+      wantArm = false;
+      $('armBtn').textContent = '解锁';
+    }
+
+    $('linkDot').className = s.link ? 'dot on' : 'dot';
+    $('linkTxt').textContent = s.link ? '在线' : '失联';
+    $('linkHint').textContent = s.link
+      ? '指令正常，' + (armed ? '保持手在急停上' : '可点击解锁')
+      : '收不到指令，电机已停桨';
+
+    if (lastLink === null || lastLink !== s.link) {
+      lastLink = s.link;
+    }
+
+    updateTips(s, armed);
+  }
+
+  /* ---- 根据遥测给出调参提示（1 秒最多刷新一次，内容不变不动） ---- */
+  var hist = [];
+  var lastTipsText = '';
+  var lastTipsAt = 0;
+
+  function meanOf(a) {
+    var sum = 0;
+    for (var i = 0; i < a.length; i++) { sum += a[i]; }
+    return sum / a.length;
+  }
+
+  function stdOf(a) {
+    var m = meanOf(a), acc = 0;
+    for (var i = 0; i < a.length; i++) { acc += (a[i] - m) * (a[i] - m); }
+    return Math.sqrt(acc / a.length);
+  }
+
+  function updateTips(s, armed) {
+    hist.push({ roll: s.roll, pitch: s.pitch });
+    if (hist.length > 12) { hist.shift(); }
+
+    var tips = [];
+
+    if (armed && Math.abs(s.gz) > 40) {
+      tips.push('偏航在自旋 ' + Math.round(Math.abs(s.gz)) +
+                '°/s：本版本没有偏航控制；若转速很高，先检查四个桨的顺桨/反桨是否装对');
+    }
+
+    if (hist.length >= 6) {
+      var rs = hist.map(function (x) { return x.roll; });
+      var ps = hist.map(function (x) { return x.pitch; });
+      var osc = Math.max(stdOf(rs), stdOf(ps));
+      if (osc > 6) {
+        tips.push('姿态摆动 ±' + osc.toFixed(1) + '°：先把 Kp 降 0.1~0.2（当前 ' +
+                  s.kp.toFixed(2) + '）或把限幅降一点');
+      } else if (osc > 3) {
+        tips.push('轻微摆动（±' + osc.toFixed(1) + '°）：可小步降 Kp 或略增 Kd');
+      }
+    }
+
+    var am = Math.sqrt(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
+    if (Math.abs(am - 1) > 0.12) {
+      tips.push('振动偏大（|acc|=' + am.toFixed(2) + 'g）：检查桨叶平衡、机架螺丝是否松动');
+    }
+
+    if (s.vbat > 0 && s.vbat < 3.5) {
+      tips.push('电池 ' + s.vbat.toFixed(2) + 'V 偏低，推力裕度不足，建议先充满');
+    }
+
+    if (armed && Math.max(Math.abs(s.roll), Math.abs(s.pitch)) > 8) {
+      tips.push('持续倾斜：检查重心偏移或某一电机推力偏弱');
+    }
+
+    var text = tips.map(function (t) { return '• ' + t; }).join('\n');
+    var nowMs = Date.now();
+    if (text !== lastTipsText && nowMs - lastTipsAt > 1000) {
+      $('tips').innerHTML = tips.map(function (t) { return '• ' + t; }).join('<br>');
+      lastTipsText = text;
+      lastTipsAt = nowMs;
+    }
+  }
+
+  $('armBtn').addEventListener('click', function () {
+    wantArm = !wantArm;
+    armClickAt = Date.now();
+    if (wantArm) {
+      $('thr').value = 0;
+      $('thrVal').textContent = '0';
+    }
+    this.textContent = wantArm ? '上锁' : '解锁';
+    post();
+  });
+
+  $('stopBtn').addEventListener('click', function () {
+    wantArm = false;
+    $('thr').value = 0;
+    $('thrVal').textContent = '0';
+    $('armBtn').textContent = '解锁';
+    post();
+  });
+
+  $('thr').addEventListener('input', function () {
+    $('thrVal').textContent = parseFloat(this.value).toFixed(0);
+    $('thrOut').textContent = parseFloat(this.value).toFixed(1) + '%';
+  });
+
+  /* ---- 实时调参 ---- */
+  function updateTuneLabels() {
+    $('kpV').textContent = parseFloat($('kp').value).toFixed(1);
+    $('kdV').textContent = parseFloat($('kd').value).toFixed(3);
+    $('limV').textContent = parseFloat($('lim').value).toFixed(0) + '%';
+  }
+
+  ['kp', 'kd', 'lim'].forEach(function (id) {
+    $(id).addEventListener('input', function () {
+      updateTuneLabels();
+      post();
+    });
+  });
+
+  $('tuneReset').addEventListener('click', function () {
+    $('kp').value = 12;
+    $('kd').value = 0.12;
+    $('lim').value = 20;
+    yawSign = 1;
+    $('yawBtn').textContent = '+1';
+    updateTuneLabels();
+    post();
+  });
+
+  $('yawBtn').addEventListener('click', function () {
+    yawSign = -yawSign;
+    this.textContent = yawSign > 0 ? '+1' : '-1';
+    post();
+  });
+
+  /* 首帧先读固件里的当前参数，避免刷新页面把调好的值覆盖成默认 */
+  function initTune() {
+    fetch('/state', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (s) {
+        if (typeof s.kp === 'number') { $('kp').value = s.kp; }
+        if (typeof s.kd === 'number') { $('kd').value = s.kd; }
+        if (typeof s.lim === 'number') { $('lim').value = s.lim; }
+        if (typeof s.ysign === 'number') {
+          yawSign = s.ysign > 0 ? 1 : -1;
+          $('yawBtn').textContent = yawSign > 0 ? '+1' : '-1';
+        }
+        updateTuneLabels();
+      })
+      .catch(function () {})
+      .then(function () {
+        initDone = true;
+        post();
+      });
+  }
+
+  setInterval(post, 100);   /* 10Hz 指令，响应里带回遥测，超过 1.2s 断流即停桨 */
+
+  /* 链路看门狗：1.2 秒无响应提示波动，3 秒仍无响应才判定失联 */
+  setInterval(function () {
+    var silent = Date.now() - lastOkAt;
+    if (silent > 3000) {
+      $('linkDot').className = 'dot';
+      $('linkTxt').textContent = '失联';
+      $('linkHint').textContent = '收不到指令，电机已停桨；请检查 WiFi，或重新打开本页';
+    } else if (silent > 1200) {
+      $('linkDot').className = 'dot warn';
+      $('linkTxt').textContent = '信号波动';
+      $('linkHint').textContent = '指令中断，电机已停桨，正在重连…';
+    }
+  }, 250);
+
+  /* ---- 串口日志镜像 ---- */
+  var logs = [];
+  var logSince = -1;
+
+  function pollLog() {
+    fetch('/log?since=' + logSince, { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j.lines && j.lines.length) {
+          logs = logs.concat(j.lines);
+          if (logs.length > 160) { logs = logs.slice(-160); }
+          var box = $('log');
+          box.textContent = logs.join('\n');
+          box.scrollTop = box.scrollHeight;
+        }
+        logSince = j.next;
+        $('logMeta').textContent = '共 ' + j.total + ' 行';
+      })
+      .catch(function () {});
+  }
+
+  setInterval(pollLog, 1000);
+  pollLog();
+  initTune();
+  /* 兜底：如果首帧读参数卡住，1.5 秒后也要开始发指令 */
+  setTimeout(function () { if (!initDone) { initDone = true; post(); } }, 1500);
+</script>
+</body>
+</html>
