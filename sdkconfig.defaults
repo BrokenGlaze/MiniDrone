@@ -1,0 +1,26 @@
+# MiniDrone 默认配置：ESP32-S3
+
+# 目标芯片（idf.py set-target esp32s3 也会写入同样配置）
+CONFIG_IDF_TARGET="esp32s3"
+
+# 主频 240MHz
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# 串口日志波特率
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# 调试阶段关闭任务看门狗，避免单步调试或长时间阻塞时被复位
+CONFIG_ESP_TASK_WDT_EN=n
+
+# 飞控对实时性敏感，日志默认级别设为 INFO（后续可按需改 DEBUG）
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# 1ms 系统节拍：500Hz 控制循环需要 vTaskDelay(2) 确实等于 2ms
+# （默认 100Hz 时 pdMS_TO_TICKS(2)=0，循环会跑成 ~27kHz）
+CONFIG_FREERTOS_HZ=1000
+
+# 板载 flash 实际 4MB；加 WiFi + 网页后固件超过 1MB，改用自定义 2MB app 分区
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

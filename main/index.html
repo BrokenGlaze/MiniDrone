@@ -33,8 +33,9 @@
   .motors{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}
   .motors .cell{text-align:center}
   .motors .v{font-size:16px}
-  .thrRow{display:flex;align-items:center;gap:14px}
-  .thrVal{min-width:74px;text-align:right;font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
+  .thrRow{display:flex;align-items:center;gap:8px}
+  .thrVal{text-align:right;font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
+  .nudge{width:58px;padding:16px 0;font-size:24px;font-weight:700;background:#1c2330}
   input[type=range]{
     -webkit-appearance:none;appearance:none;width:100%;height:56px;background:transparent;margin:0;
   }
@@ -66,6 +67,10 @@
   .tune .val{width:58px;text-align:right;font-size:14px;font-variant-numeric:tabular-nums}
   .mini{font-size:12px;padding:6px 10px;border-radius:8px;background:#222834;border:1px solid var(--line);color:var(--muted)}
   .tips{margin-top:8px;font-size:12.5px;line-height:1.7;color:var(--warn)}
+  .padwrap{display:flex;justify-content:center;margin-top:10px}
+  .pad{position:relative;width:180px;height:180px;border-radius:50%;background:#12161e;border:1px solid var(--line);touch-action:none}
+  .pad:before{content:"";position:absolute;inset:34px;border-radius:50%;border:1px dashed #2a3140}
+  .knob{position:absolute;left:60px;top:60px;width:60px;height:60px;border-radius:50%;background:var(--accent);box-shadow:0 0 14px rgba(77,163,255,.35);will-change:transform}
   .logbox{
     height:200px;overflow-y:auto;background:#0b0e13;border:1px solid var(--line);
     border-radius:10px;padding:8px 10px;margin:8px 0 0;
@@ -110,10 +115,21 @@
   </div>
 
   <div class="card">
-    <div class="thrRow">
-      <input id="thr" type="range" min="0" max="65" step="0.5" value="0" disabled>
-      <div class="thrVal"><span id="thrVal">0</span>%</div>
+    <div class="state"><span>方向摇杆</span><span class="k" id="dirVal">0.0° / 0.0°</span></div>
+    <div class="padwrap">
+      <div class="pad" id="pad"><div class="knob" id="knob"></div></div>
     </div>
+    <div class="hint">上 = 前进，下 = 后退，左右 = 横滚；松手自动回中，最大 ±15°。</div>
+  </div>
+
+  <div class="card">
+    <div class="state"><span>油门</span><span class="k" id="thrMode">粗调 0~100%</span></div>
+    <div class="thrRow">
+      <button id="thrMinus" class="mini nudge">−</button>
+      <input id="thr" type="range" min="0" max="100" step="0.5" value="0" disabled>
+      <button id="thrPlus" class="mini nudge">+</button>
+    </div>
+    <div class="thrVal" style="text-align:right"><span id="thrVal">0</span>%</div>
     <div class="btns">
       <button id="armBtn">解锁</button>
       <button id="stopBtn">急停</button>
@@ -122,7 +138,12 @@
   </div>
 
   <div class="card">
-    <div class="state"><span>调参（实时生效）</span><button id="tuneReset" class="mini">恢复默认</button></div>
+    <div class="state"><span>调参（实时生效）</span>
+      <span style="display:flex;gap:8px">
+        <button id="autoBtn" class="mini">自动稳定：关</button>
+        <button id="tuneReset" class="mini">恢复默认</button>
+      </span>
+    </div>
     <div class="tune"><label>角度Kp</label><input id="kp" type="range" min="0" max="30" step="0.5" value="12"><span class="val" id="kpV">12.0</span></div>
     <div class="tune"><label>速率Kp</label><input id="kd" type="range" min="0" max="0.5" step="0.01" value="0.12"><span class="val" id="kdV">0.120</span></div>
     <div class="tune"><label>限幅</label><input id="lim" type="range" min="5" max="45" step="1" value="20"><span class="val" id="limV">20%</span></div>
@@ -148,6 +169,10 @@
   var lastOkAt = Date.now();
   var initDone = false;
   var yawSign = 1;
+  var spRoll = 0;      /* 摇杆映射的目标横滚角 */
+  var spPitch = 0;     /* 摇杆映射的目标俯仰角（负 = 机头下压 = 前进） */
+  var padActive = false;
+  var autoTune = false;
 
   function post() {
     if (!initDone) { return; }
@@ -160,7 +185,10 @@
         kp: parseFloat($('kp').value),
         kd: parseFloat($('kd').value),
         lim: parseFloat($('lim').value),
-        ysign: yawSign
+        ysign: yawSign,
+        sr: spRoll,
+        sp: spPitch,
+        "auto": autoTune ? 1 : 0
       })
     }).then(function (r) { return r.json(); })
       .then(render)
@@ -272,8 +300,7 @@
     wantArm = !wantArm;
     armClickAt = Date.now();
     if (wantArm) {
-      $('thr').value = 0;
-      $('thrVal').textContent = '0';
+      setThrottle(0);
     }
     this.textContent = wantArm ? '上锁' : '解锁';
     post();
@@ -281,15 +308,104 @@
 
   $('stopBtn').addEventListener('click', function () {
     wantArm = false;
-    $('thr').value = 0;
-    $('thrVal').textContent = '0';
+    setThrottle(0);
     $('armBtn').textContent = '解锁';
     post();
   });
 
+  /* ---- 油门：45% 以上自动进入精细模式 ---- */
+  var FINE_FROM = 45;
+
+  function applyThrMode(v) {
+    var el = $('thr');
+    var fine = v >= FINE_FROM;
+    var isFine = parseFloat(el.min) > 0;
+    if (fine && !isFine) {
+      el.min = 40; el.max = 100; el.step = 0.1;
+    } else if (!fine && isFine) {
+      el.min = 0; el.max = 100; el.step = 0.5;
+    }
+    $('thrMode').textContent = fine ? '精细 40~100%' : '粗调 0~100%';
+  }
+
+  function setThrottle(v) {
+    v = Math.max(0, Math.min(100, v));
+    var el = $('thr');
+    if (v < FINE_FROM && parseFloat(el.min) > 0) {
+      el.min = 0; el.max = 100; el.step = 0.5;
+    }
+    el.value = v;
+    applyThrMode(v);
+    $('thrVal').textContent = parseFloat(el.value).toFixed(1);
+  }
+
   $('thr').addEventListener('input', function () {
-    $('thrVal').textContent = parseFloat(this.value).toFixed(0);
-    $('thrOut').textContent = parseFloat(this.value).toFixed(1) + '%';
+    applyThrMode(parseFloat(this.value));
+    $('thrVal').textContent = parseFloat(this.value).toFixed(1);
+  });
+
+  /* ± 微调按钮，长按连续 */
+  function bindNudge(id, delta) {
+    var timer = null;
+    function step() {
+      setThrottle(parseFloat($('thr').value) + delta);
+      post();
+    }
+    $(id).addEventListener('pointerdown', function (ev) {
+      ev.preventDefault();
+      step();
+      timer = setInterval(step, 120);
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (e) {
+      $(id).addEventListener(e, function () {
+        if (timer) { clearInterval(timer); timer = null; }
+      });
+    });
+  }
+  bindNudge('thrMinus', -0.2);
+  bindNudge('thrPlus', 0.2);
+
+  /* ---- 方向摇杆 ---- */
+  var PAD_RANGE = 58;
+  var PAD_TILT = 15;
+
+  function setKnob(nx, ny) {
+    var len = Math.sqrt(nx * nx + ny * ny);
+    if (len > 1) { nx /= len; ny /= len; }
+    $('knob').style.transform =
+      'translate(' + (nx * PAD_RANGE) + 'px,' + (ny * PAD_RANGE) + 'px)';
+    spRoll = nx * PAD_TILT;
+    spPitch = ny * PAD_TILT;
+    $('dirVal').textContent = spRoll.toFixed(1) + '° / ' + spPitch.toFixed(1) + '°';
+  }
+
+  function padMove(ev) {
+    var r = $('pad').getBoundingClientRect();
+    setKnob((ev.clientX - (r.left + r.width / 2)) / (r.width / 2),
+            (ev.clientY - (r.top + r.height / 2)) / (r.height / 2));
+  }
+
+  $('pad').addEventListener('pointerdown', function (ev) {
+    padActive = true;
+    this.setPointerCapture(ev.pointerId);
+    padMove(ev);
+  });
+  $('pad').addEventListener('pointermove', function (ev) {
+    if (padActive) { padMove(ev); }
+  });
+  $('pad').addEventListener('pointerup', function () {
+    padActive = false;
+    setKnob(0, 0);
+  });
+  $('pad').addEventListener('pointercancel', function () {
+    padActive = false;
+    setKnob(0, 0);
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      padActive = false;
+      setKnob(0, 0);
+    }
   });
 
   /* ---- 实时调参 ---- */
@@ -322,6 +438,12 @@
     post();
   });
 
+  $('autoBtn').addEventListener('click', function () {
+    autoTune = !autoTune;
+    this.textContent = autoTune ? '自动稳定：开' : '自动稳定：关';
+    post();
+  });
+
   /* 首帧先读固件里的当前参数，避免刷新页面把调好的值覆盖成默认 */
   function initTune() {
     fetch('/state', { cache: 'no-store' })
@@ -333,6 +455,10 @@
         if (typeof s.ysign === 'number') {
           yawSign = s.ysign > 0 ? 1 : -1;
           $('yawBtn').textContent = yawSign > 0 ? '+1' : '-1';
+        }
+        if (typeof s.auto === 'number') {
+          autoTune = s.auto === 1;
+          $('autoBtn').textContent = autoTune ? '自动稳定：开' : '自动稳定：关';
         }
         updateTuneLabels();
       })
@@ -383,6 +509,7 @@
   setInterval(pollLog, 1000);
   pollLog();
   initTune();
+  setKnob(0, 0);
   /* 兜底：如果首帧读参数卡住，1.5 秒后也要开始发指令 */
   setTimeout(function () { if (!initDone) { initDone = true; post(); } }, 1500);
 </script>

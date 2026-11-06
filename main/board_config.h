@@ -96,7 +96,7 @@
 
 /* ---------------- 飞行控制参数（第 5 步） ---------------- */
 #define BOARD_IMU_CALIB_SAMPLES         250      // 上电静止零偏采样数（约 0.5 秒）
-#define BOARD_ARM_LEVEL_ANGLE_DEG       20.0f    // 解锁允许的最大初始倾角
+#define BOARD_ARM_LEVEL_ANGLE_DEG       8.0f     // 解锁允许的最大初始倾角（原 20° 太松，倾斜解锁会直接翻）
 #define BOARD_SAFETY_MAX_ANGLE_DEG      60.0f    // 超过即锁电机
 
 /* ---------------- 网页遥控（WiFi AP + HTTP） ---------------- */
@@ -104,9 +104,10 @@
 #define BOARD_WIFI_SSID                 "MiniDrone"
 #define BOARD_WIFI_PASS                 "12345678"
 #define BOARD_WIFI_CHANNEL              6
-#define BOARD_WEB_MAX_THROTTLE_PERCENT  65.0f    // 网页油门上限（%）
+#define BOARD_WEB_MAX_THROTTLE_PERCENT  100.0f   // 网页油门上限（%）
 #define BOARD_WEB_DEADMAN_MS            1200     // 超过这么久收不到指令就停桨（留出 WiFi 抖动余量）
-#define BOARD_WEB_ARM_RAMP_PERCENT_PER_S 150.0f  // 解锁后油门爬升速率，避免瞬间起转
+#define BOARD_WEB_ARM_RAMP_PERCENT_PER_S 40.0f   // 解锁后油门爬升速率（%/s），慢一点更好微调
+#define BOARD_WEB_MAX_TILT_DEG          15.0f    // 摇杆满偏对应的目标倾角（°）
 #define BOARD_FLIGHT_LOG_INTERVAL_MS    1000     // 解锁时状态日志间隔（1Hz，够看趋势又不占串口）
 #define BOARD_FLIGHT_IDLE_LOG_MS        5000     // 上锁时只做心跳，5 秒一行
 

@@ -46,6 +46,9 @@ typedef struct {
     float   kd;
     float   out_limit;
     int     yaw_sign;
+    float   sp_roll;
+    float   sp_pitch;
+    bool    auto_tune;
 } cmd_store_t;
 
 typedef struct {
@@ -69,6 +72,9 @@ static float s_kp = BOARD_ANGLE_KP;
 static float s_kd = BOARD_RATE_KP;
 static float s_lim = BOARD_PID_OUTPUT_LIMIT;
 static int   s_ysign = BOARD_YAW_SIGN_DEFAULT;
+static float s_sp_roll;
+static float s_sp_pitch;
+static bool  s_auto_tune = false;
 
 /* ---------------- 简易 JSON 取值（够用且不引入依赖） ---------------- */
 static bool json_get_number(const char *json, const char *key, float *out)
@@ -185,10 +191,16 @@ static esp_err_t cmd_post(httpd_req_t *req)
     float kd = s_kd;
     float lim = s_lim;
     float ysign = (float)s_ysign;
+    float sp_roll = s_sp_roll;
+    float sp_pitch = s_sp_pitch;
+    float auto_tune = s_auto_tune ? 1.0f : 0.0f;
     json_get_number(body, "kp", &kp);
     json_get_number(body, "kd", &kd);
     json_get_number(body, "lim", &lim);
     json_get_number(body, "ysign", &ysign);
+    json_get_number(body, "sr", &sp_roll);
+    json_get_number(body, "sp", &sp_pitch);
+    json_get_number(body, "auto", &auto_tune);
 
     /* 限幅保护：避免网页误填把增益推到危险值 */
     if (!isfinite(kp) || kp < 0.0f) {
@@ -208,6 +220,22 @@ static esp_err_t cmd_post(httpd_req_t *req)
     }
     int sign = (ysign >= 0.0f) ? 1 : -1;
 
+    /* 摇杆目标倾角限幅 */
+    if (!isfinite(sp_roll)) {
+        sp_roll = 0.0f;
+    } else if (sp_roll > BOARD_WEB_MAX_TILT_DEG) {
+        sp_roll = BOARD_WEB_MAX_TILT_DEG;
+    } else if (sp_roll < -BOARD_WEB_MAX_TILT_DEG) {
+        sp_roll = -BOARD_WEB_MAX_TILT_DEG;
+    }
+    if (!isfinite(sp_pitch)) {
+        sp_pitch = 0.0f;
+    } else if (sp_pitch > BOARD_WEB_MAX_TILT_DEG) {
+        sp_pitch = BOARD_WEB_MAX_TILT_DEG;
+    } else if (sp_pitch < -BOARD_WEB_MAX_TILT_DEG) {
+        sp_pitch = -BOARD_WEB_MAX_TILT_DEG;
+    }
+
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_cmd.throttle = thr;
     s_cmd.armed    = (arm > 0.5f);
@@ -217,10 +245,16 @@ static esp_err_t cmd_post(httpd_req_t *req)
     s_cmd.kd       = kd;
     s_cmd.out_limit = lim;
     s_cmd.yaw_sign  = sign;
+    s_cmd.sp_roll   = sp_roll;
+    s_cmd.sp_pitch  = sp_pitch;
+    s_cmd.auto_tune = (auto_tune > 0.5f);
     s_kp = kp;
     s_kd = kd;
     s_lim = lim;
     s_ysign = sign;
+    s_sp_roll = sp_roll;
+    s_sp_pitch = sp_pitch;
+    s_auto_tune = s_cmd.auto_tune;
     telem_t tm = s_tm;
     xSemaphoreGive(s_lock);
 
@@ -230,11 +264,12 @@ static esp_err_t cmd_post(httpd_req_t *req)
              "{\"ok\":1,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,"
              "\"fl\":%.0f,\"fr\":%.0f,\"rl\":%.0f,\"rr\":%.0f,"
              "\"vbat\":%.2f,\"thr\":%.1f,\"armed\":%d,\"link\":1,"
-             "\"kp\":%.2f,\"kd\":%.3f,\"lim\":%.0f,\"ysign\":%d,"
+             "\"kp\":%.2f,\"kd\":%.3f,\"lim\":%.0f,\"ysign\":%d,\"auto\":%d,"
              "\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,"
              "\"gx\":%.0f,\"gy\":%.0f,\"gz\":%.0f}",
              tm.roll, tm.pitch, tm.yaw, tm.fl, tm.fr, tm.rl, tm.rr,
              tm.vbat, tm.thr, tm.armed ? 1 : 0, kp, kd, lim, sign,
+             s_cmd.auto_tune ? 1 : 0,
              tm.acc[0], tm.acc[1], tm.acc[2],
              tm.gyro[0], tm.gyro[1], tm.gyro[2]);
 
@@ -251,6 +286,7 @@ static esp_err_t state_get(httpd_req_t *req)
     telem_t tm = s_tm;
     float kp = s_kp, kd = s_kd, lim = s_lim;
     int ysign = s_ysign;
+    bool auto_tune = s_auto_tune;
     bool link = s_cmd.valid &&
                 (esp_timer_get_time() - s_cmd.last_us <
                  (int64_t)BOARD_WEB_DEADMAN_MS * 1000);
@@ -260,9 +296,10 @@ static esp_err_t state_get(httpd_req_t *req)
              "{\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,"
              "\"fl\":%.0f,\"fr\":%.0f,\"rl\":%.0f,\"rr\":%.0f,"
              "\"vbat\":%.2f,\"thr\":%.1f,\"armed\":%d,\"link\":%d,"
-             "\"kp\":%.2f,\"kd\":%.3f,\"lim\":%.0f,\"ysign\":%d}",
+             "\"kp\":%.2f,\"kd\":%.3f,\"lim\":%.0f,\"ysign\":%d,\"auto\":%d}",
              tm.roll, tm.pitch, tm.yaw, tm.fl, tm.fr, tm.rl, tm.rr,
-             tm.vbat, tm.thr, tm.armed ? 1 : 0, link ? 1 : 0, kp, kd, lim, ysign);
+             tm.vbat, tm.thr, tm.armed ? 1 : 0, link ? 1 : 0, kp, kd, lim, ysign,
+             auto_tune ? 1 : 0);
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -459,6 +496,9 @@ bool web_control_get(rc_cmd_t *out)
     out->kd       = s_kd;
     out->out_limit = s_lim;
     out->yaw_sign = s_ysign;
+    out->sp_roll  = s_sp_roll;
+    out->sp_pitch = s_sp_pitch;
+    out->auto_tune = s_auto_tune;
     xSemaphoreGive(s_lock);
 
     if (!fresh) {

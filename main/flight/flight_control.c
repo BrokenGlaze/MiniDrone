@@ -41,29 +41,56 @@ static float clampf(float v, float lo, float hi)
     return v;
 }
 
-/* 静止采样求陀螺零偏 */
+/* 静止采样求陀螺零偏：带静止性校验，避免开机时被碰动导致零偏差几十 °/s */
 static bool calibrate_gyro_bias(float bias[3])
 {
-    float sum[3] = { 0 };
-    uint32_t n = 0;
-    mpu6500_data_t d = { 0 };
+    for (int attempt = 0; attempt < 4; attempt++) {
+        float sum[3] = { 0 };
+        float mn[3] = { 0 }, mx[3] = { 0 };
+        uint32_t n = 0;
+        mpu6500_data_t d = { 0 };
 
-    for (int i = 0; i < BOARD_IMU_CALIB_SAMPLES; i++) {
-        if (mpu6500_read(&d)) {
-            for (int k = 0; k < 3; k++) {
-                sum[k] += d.gyro_dps[k];
+        for (int i = 0; i < BOARD_IMU_CALIB_SAMPLES; i++) {
+            if (mpu6500_read(&d)) {
+                for (int k = 0; k < 3; k++) {
+                    if (n == 0) {
+                        mn[k] = mx[k] = d.gyro_dps[k];
+                    }
+                    sum[k] += d.gyro_dps[k];
+                    if (d.gyro_dps[k] < mn[k]) {
+                        mn[k] = d.gyro_dps[k];
+                    }
+                    if (d.gyro_dps[k] > mx[k]) {
+                        mx[k] = d.gyro_dps[k];
+                    }
+                }
+                n++;
             }
-            n++;
+            vTaskDelay(pdMS_TO_TICKS(2));
         }
-        vTaskDelay(pdMS_TO_TICKS(2));
+        if (n == 0) {
+            return false;
+        }
+
+        float spread = 0.0f, max_abs = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            bias[k] = sum[k] / (float)n;
+            if (mx[k] - mn[k] > spread) {
+                spread = mx[k] - mn[k];
+            }
+            if (fabsf(bias[k]) > max_abs) {
+                max_abs = fabsf(bias[k]);
+            }
+        }
+
+        if (spread < 2.0f && max_abs < 20.0f) {
+            return true;
+        }
+        ESP_LOGW(TAG, "机体未静止（抖动 %.1f°/s，零偏 %.1f°/s），重新校准",
+                 spread, max_abs);
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
-    if (n == 0) {
-        return false;
-    }
-    for (int k = 0; k < 3; k++) {
-        bias[k] = sum[k] / (float)n;
-    }
-    return true;
+    return true;   /* 多次仍不理想时用最后一次结果，后续静止重估会继续修正 */
 }
 
 /* X 构型混控
@@ -153,6 +180,26 @@ void flight_control_run(void)
     uint32_t last_tips_mask = 0;
     TickType_t last_tips_log = 0;
 
+    /* 自动增益守护 */
+    bool auto_tune = false;
+    float last_user_kp = -1.0f, last_user_kd = -1.0f;
+    float base_angle_kp = BOARD_ANGLE_KP;
+    float base_rate_kp = BOARD_RATE_KP;
+    float win_min_roll = 0, win_max_roll = 0, win_min_pitch = 0, win_max_pitch = 0;
+    double win_rate_sq = 0;
+    uint32_t win_n = 0;
+    TickType_t last_gain_tick = 0;
+    TickType_t last_gain_adj = 0;
+    uint32_t stable_wins = 0;
+
+    /* 静止时自动重估陀螺零偏：开机校准时若机体被碰过，零偏会错到几十 °/s，
+     * 互补滤波里只有一个很弱的加速度修正，会形成几度甚至十几度的固定偏差。
+     * 解锁前只要检测到机体确实静止，就用实测均值覆盖零偏。 */
+    double g_sum[3] = { 0 };
+    float g_min[3] = { 0 }, g_max[3] = { 0 };
+    uint32_t g_n = 0;
+    bool g_init = false;
+
     ESP_LOGW(TAG, "等待网页解锁：|roll|、|pitch| < %.0f°", BOARD_ARM_LEVEL_ANGLE_DEG);
 
     while (1) {
@@ -160,11 +207,26 @@ void flight_control_run(void)
         bool have_cmd = web_control_get(&cmd);
         bool want_arm = have_cmd && cmd.armed;
 
-        /* 网页实时调参：kp=外环角度增益，kd=内环角速度增益，立即生效 */
+        /* 网页调参：只有用户真的拖动滑块才覆盖；否则保留自动守护的结果 */
         if (have_cmd) {
-            s_angle_kp = cmd.kp;
-            s_rate_roll_pid.kp  = s_rate_pitch_pid.kp  = cmd.kd;
+            if (cmd.kp != last_user_kp) {
+                last_user_kp = cmd.kp;
+                base_angle_kp = cmd.kp;
+                s_angle_kp = cmd.kp;
+                stable_wins = 0;
+            }
+            if (cmd.kd != last_user_kd) {
+                last_user_kd = cmd.kd;
+                base_rate_kp = cmd.kd;
+                s_rate_roll_pid.kp = s_rate_pitch_pid.kp = cmd.kd;
+                stable_wins = 0;
+            }
             s_rate_roll_pid.out_limit = s_rate_pitch_pid.out_limit = cmd.out_limit;
+
+            if (cmd.auto_tune != auto_tune) {
+                auto_tune = cmd.auto_tune;
+                ESP_LOGW(TAG, "自动增益守护：%s", auto_tune ? "开启" : "关闭");
+            }
         }
 
         if (mpu6500_read(&d)) {
@@ -174,6 +236,28 @@ void flight_control_run(void)
             float dt_s = (float)(now_us - last_us) * 1e-6f;
             last_us = now_us;
             attitude_update(&att, d.accel_g, d.gyro_dps, dt_s);
+
+            /* 上锁状态下统计原始陀螺数据，用于静止时重估零偏 */
+            if (!armed) {
+                if (!g_init) {
+                    for (int k = 0; k < 3; k++) {
+                        g_min[k] = g_max[k] = d.gyro_dps[k];
+                        g_sum[k] = 0.0;
+                    }
+                    g_init = true;
+                    g_n = 0;
+                }
+                for (int k = 0; k < 3; k++) {
+                    g_sum[k] += d.gyro_dps[k];
+                    if (d.gyro_dps[k] < g_min[k]) {
+                        g_min[k] = d.gyro_dps[k];
+                    }
+                    if (d.gyro_dps[k] > g_max[k]) {
+                        g_max[k] = d.gyro_dps[k];
+                    }
+                }
+                g_n++;
+            }
 
             bool safety_trip = fabsf(att.roll_deg) > BOARD_SAFETY_MAX_ANGLE_DEG ||
                                fabsf(att.pitch_deg) > BOARD_SAFETY_MAX_ANGLE_DEG;
@@ -239,18 +323,42 @@ void flight_control_run(void)
                     s_rate_pitch_lpf += RATE_LPF_ALPHA * (rate_pitch - s_rate_pitch_lpf);
                     s_rate_yaw_lpf   += RATE_LPF_ALPHA * (rate_yaw   - s_rate_yaw_lpf);
 
-                    float sp_roll  = clampf(s_angle_kp * (0.0f - att.roll_deg),
-                                            -BOARD_RATE_MAX_DPS, BOARD_RATE_MAX_DPS);
-                    float sp_pitch = clampf(s_angle_kp * (0.0f - att.pitch_deg),
-                                            -BOARD_RATE_MAX_DPS, BOARD_RATE_MAX_DPS);
+                    /* 自动增益窗口：只统计真正在飞（油门 >15%）时的姿态波动 */
+                    if (applied > 15.0f) {
+                        if (win_n == 0) {
+                            win_min_roll = win_max_roll = att.roll_deg;
+                            win_min_pitch = win_max_pitch = att.pitch_deg;
+                        } else {
+                            win_min_roll = fminf(win_min_roll, att.roll_deg);
+                            win_max_roll = fmaxf(win_max_roll, att.roll_deg);
+                            win_min_pitch = fminf(win_min_pitch, att.pitch_deg);
+                            win_max_pitch = fmaxf(win_max_pitch, att.pitch_deg);
+                        }
+                        win_rate_sq += (double)rate_roll * rate_roll + (double)rate_pitch * rate_pitch;
+                        win_n++;
+                    }
+
+                    /* 外环：目标倾角来自网页摇杆（前后/左右），换算成目标角速度 */
+                    float tgt_roll  = have_cmd ? cmd.sp_roll  : 0.0f;
+                    float tgt_pitch = have_cmd ? cmd.sp_pitch : 0.0f;
+
+                    float rate_sp_roll  = clampf(s_angle_kp * (tgt_roll  - att.roll_deg),
+                                                  -BOARD_RATE_MAX_DPS, BOARD_RATE_MAX_DPS);
+                    float rate_sp_pitch = clampf(s_angle_kp * (tgt_pitch - att.pitch_deg),
+                                                  -BOARD_RATE_MAX_DPS, BOARD_RATE_MAX_DPS);
 
                     /* 内环做 PI：第三个参数传 0，pid_update 的 D 项不参与 */
-                    float roll_corr  = pid_update(&s_rate_roll_pid,  sp_roll  - s_rate_roll_lpf,
+                    float roll_corr  = pid_update(&s_rate_roll_pid,  rate_sp_roll  - s_rate_roll_lpf,
                                                   0.0f, dt_s);
-                    float pitch_corr = pid_update(&s_rate_pitch_pid, sp_pitch - s_rate_pitch_lpf,
+                    float pitch_corr = pid_update(&s_rate_pitch_pid, rate_sp_pitch - s_rate_pitch_lpf,
                                                   0.0f, dt_s);
                     float yaw_corr   = pid_update(&s_yaw_pid, 0.0f - s_rate_yaw_lpf,
                                                   0.0f, dt_s);
+
+                    /* 低油门时限幅跟着缩小：避免在地面把一侧电机顶满、直接翻倒 */
+                    float corr_cap = fminf(s_rate_roll_pid.out_limit, applied * 0.6f + 2.0f);
+                    roll_corr  = clampf(roll_corr,  -corr_cap, corr_cap);
+                    pitch_corr = clampf(pitch_corr, -corr_cap, corr_cap);
 
                     last_roll_corr = roll_corr;
                     last_pitch_corr = pitch_corr;
@@ -272,6 +380,81 @@ void flight_control_run(void)
         }
 
         TickType_t now = xTaskGetTickCount();
+
+        /* 自动增益守护：每秒评估一次 1 秒窗口内的姿态摆动 */
+        if ((now - last_gain_tick) >= pdMS_TO_TICKS(1000)) {
+            /* 上锁且确实静止时重估陀螺零偏 */
+            if (!armed && g_n > 100) {
+                float spread = 0.0f;
+                float mean[3];
+                for (int k = 0; k < 3; k++) {
+                    mean[k] = (float)(g_sum[k] / (double)g_n);
+                    float s = g_max[k] - g_min[k];
+                    if (s > spread) {
+                        spread = s;
+                    }
+                }
+                if (spread < 2.0f) {
+                    bool changed = false;
+                    for (int k = 0; k < 3; k++) {
+                        if (fabsf(mean[k] - bias[k]) > 5.0f) {
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        for (int k = 0; k < 3; k++) {
+                            bias[k] = mean[k];
+                        }
+                        attitude_set_bias(&att, bias);
+                        ESP_LOGW(TAG, "静止重估零偏：%+.1f / %+.1f / %+.1f °/s",
+                                 bias[0], bias[1], bias[2]);
+                    }
+                }
+            }
+            g_n = 0;
+            g_init = false;
+
+            if (auto_tune && armed && win_n > 100) {
+                float pp = fmaxf(win_max_roll - win_min_roll,
+                                 win_max_pitch - win_min_pitch);
+                float rms = sqrtf((float)(win_rate_sq / (double)win_n));
+                bool bad  = (pp > 8.0f || rms > 120.0f);
+                bool good = (pp < 2.5f && rms < 40.0f);
+
+                if (bad && (now - last_gain_adj) >= pdMS_TO_TICKS(1500)) {
+                    float nk = fmaxf(4.0f, s_angle_kp * 0.94f);
+                    float nr = fmaxf(0.04f, s_rate_roll_pid.kp * 0.94f);
+                    if (nk < s_angle_kp || nr < s_rate_roll_pid.kp) {
+                        ESP_LOGW(TAG, "自动降增益：角度Kp %.1f→%.1f，速率Kp %.3f→%.3f"
+                                      "（峰峰 %.1f° RMS %.0f°/s）",
+                                 s_angle_kp, nk, s_rate_roll_pid.kp, nr, pp, rms);
+                        s_angle_kp = nk;
+                        s_rate_roll_pid.kp = s_rate_pitch_pid.kp = nr;
+                        last_gain_adj = now;
+                    }
+                    stable_wins = 0;
+                } else if (good) {
+                    if (++stable_wins >= 8 && (now - last_gain_adj) >= pdMS_TO_TICKS(1500)) {
+                        float nk = fminf(base_angle_kp, s_angle_kp * 1.02f);
+                        float nr = fminf(base_rate_kp, s_rate_roll_pid.kp * 1.02f);
+                        if (nk > s_angle_kp || nr > s_rate_roll_pid.kp) {
+                            ESP_LOGI(TAG, "自动升增益：角度Kp %.1f→%.1f，速率Kp %.3f→%.3f",
+                                     s_angle_kp, nk, s_rate_roll_pid.kp, nr);
+                            s_angle_kp = nk;
+                            s_rate_roll_pid.kp = s_rate_pitch_pid.kp = nr;
+                        }
+                        stable_wins = 0;
+                        last_gain_adj = now;
+                    }
+                } else {
+                    stable_wins = 0;
+                }
+            }
+            win_n = 0;
+            win_rate_sq = 0.0;
+            last_gain_tick = now;
+        }
+
         if ((now - last_telemetry) >= pdMS_TO_TICKS(250)) {
             web_control_telemetry(att.roll_deg, att.pitch_deg, att.yaw_deg,
                                   out_fl, out_fr, out_rl, out_rr,
@@ -281,16 +464,18 @@ void flight_control_run(void)
         }
         if ((now - last_print) >=
             pdMS_TO_TICKS(armed ? BOARD_FLIGHT_LOG_INTERVAL_MS : BOARD_FLIGHT_IDLE_LOG_MS)) {
+            float vbat = vbat_read_voltage();
+
             ESP_LOGI(TAG, "%s | 油门 %.1f%% | roll %+6.1f° pitch %+6.1f° | "
                           "acc %+.2f/%+.2f/%+.2f g gyro %+4.0f/%+4.0f/%+4.0f | "
                           "FL %.0f FR %.0f RL %.0f RR %.0f | Y %+.0f | "
-                          "Kp %.1f Rkp %.3f Lim %.0f",
+                          "Kp %.1f Rkp %.3f Lim %.0f | VBAT %.2fV",
                      armed ? "解锁" : "上锁", applied,
                      att.roll_deg, att.pitch_deg,
                      d.accel_g[0], d.accel_g[1], d.accel_g[2],
                      d.gyro_dps[0], d.gyro_dps[1], d.gyro_dps[2],
                      out_fl, out_fr, out_rl, out_rr, last_yaw_corr,
-                     s_angle_kp, s_rate_roll_pid.kp, s_rate_roll_pid.out_limit);
+                     s_angle_kp, s_rate_roll_pid.kp, s_rate_roll_pid.out_limit, vbat);
             last_print = now;
 
             /* 规则提示：只在状态变化时打印，持续存在则每 5 秒重复一次 */
@@ -302,7 +487,6 @@ void flight_control_run(void)
             float acc_norm = sqrtf(d.accel_g[0] * d.accel_g[0] +
                                    d.accel_g[1] * d.accel_g[1] +
                                    d.accel_g[2] * d.accel_g[2]);
-            float vbat = vbat_read_voltage();
 
             if (armed && fabsf(d.gyro_dps[2]) > 40.0f) {
                 mask |= 1u << 0;

@@ -17,6 +17,9 @@ typedef struct {
     float kd;         /* 内环角速度增益（% per °/s） */
     float out_limit;  /* 差速限幅（%） */
     int   yaw_sign;   /* 偏航差速方向：+1 / -1 */
+    float sp_roll;    /* 目标横滚角（°），摇杆左右 */
+    float sp_pitch;   /* 目标俯仰角（°），摇杆前后 */
+    bool  auto_tune;  /* 自动增益守护开关 */
 } rc_cmd_t;
 
 /* 启动 WiFi AP 与 HTTP 服务（失败时仅打印日志，不阻塞飞控） */
